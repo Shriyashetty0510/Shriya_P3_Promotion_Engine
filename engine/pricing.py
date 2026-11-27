@@ -18,6 +18,7 @@ Cost: O(n!) in the number of *matching* item rules -> to be replaced by pruning 
 branch-and-bound in a later step.
 """
 from .spread import spread_discount
+from .index import RuleIndex, compile_rules
 
 ORDER_LEVEL = ("spend_threshold",)
 
@@ -116,15 +117,23 @@ def _order_saving(rule, base):
 
 # ---------- the one public function ----------
 
-def price_cart(cart, rules, version=1):
+#def price_cart(cart, rules, version=1):
+def price_cart(cart, rules, version=None, trace_irrelevant=True):
     units = _expand(cart)
     subtotal = sum(u["price"] for u in units)
     # deterministic rule order: higher priority first, then lower id
-    ordered = sorted(rules, key=lambda r: (-r.get("priority", 0), r["id"]))
-    item_rules = [r for r in ordered if r["type"] not in ORDER_LEVEL]
-    order_rules = [r for r in ordered if r["type"] in ORDER_LEVEL]
-    group_of = {r["id"]: r.get("exclusive_group") for r in rules}
+    #ordered = sorted(rules, key=lambda r: (-r.get("priority", 0), r["id"]))
+    #item_rules = [r for r in ordered if r["type"] not in ORDER_LEVEL]
+    #order_rules = [r for r in ordered if r["type"] in ORDER_LEVEL]
+    #group_of = {r["id"]: r.get("exclusive_group") for r in rules}
     #rule_by_id = {r["id"]: r for r in rules}
+    idx = rules if isinstance(rules, RuleIndex) else compile_rules(rules)
+    if version is None:
+       version = idx.version
+
+    ordered = idx.rules
+    item_rules, order_rules, relevant = idx.select(cart)
+    group_of = {r["id"]: r.get("exclusive_group") for r in ordered}
 
     #best = {"saving": 0, "seq": [], "order": None}   # order = (rule_id, saving)
     #best: dict = {"saving": 0, "seq": [], "order": None}
@@ -194,6 +203,14 @@ def price_cart(cart, rules, version=1):
     rejected = []
     for r in ordered:
         if r["id"] in applied_ids:
+            continue
+        if r["id"] not in relevant:
+            if trace_irrelevant:
+                rejected.append({
+                   "rule": r["id"],
+                   "reason": "threshold_not_met"
+                   if r["type"] in ORDER_LEVEL else "not_applicable"
+            })
             continue
         g = r.get("exclusive_group")
         winner = next((a["rule"] for a in applied
