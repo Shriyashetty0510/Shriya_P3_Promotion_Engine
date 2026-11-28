@@ -1,71 +1,120 @@
-# P3 Promotion and pricing engine — design
+# P3: Promotion & Pricing Engine with best-price stacking: Design
 
-## 1. The hard core
-1. **Best price is a packing problem, not a sort.** A unit carries one non-stackable promotion, so choosing promotions is weighted set packing (NP-hard). Biggest-saving-first is wrong on 8 of the 40 golden carts.
-2. **Spend thresholds couple everything.** They are checked *after* item promotions, so the cheapest total sometimes gives up an item discount to keep a bigger order discount.
-3. **Versions switch atomically; quotes replay exactly**, months later, on any replica.
-4. **Once-per-30-days holds across replicas**, even for two branches in the same second, and an abandoned order gives the offer back.
-5. **Money adds up to the cent**, across lines and partial returns.
+Stack: Python 3.13, FastAPI, PostgreSQL 16, Docker Compose (2 stateless replicas). Code map: `engine/` = pure pricing, `app/` = service + HTTP, `harness/` = golden, invariant and load checks. Run/test/limits detail: [README.md](README.md). A 2-page PDF version of this document: [DESIGN.pdf](DESIGN.pdf).
 
-## 2. Assumptions and policy
-* Integer minor units; cart lines are `{sku, category, unit price, qty}`. Rules are validated at publish and stored in canonical form.
-* One **non-stackable item promotion** per unit (percent/fixed on item or category, buy-X-get-Y, bundle). **Stackable** rules (percent/fixed, no group) always apply on top, compounding in priority order. Order-level promotions apply to the value after item promotions: at most **one non-stackable** one (the best total wins) plus any number of **stackable** ones (`spend_threshold` with `stackable: true`; one per exclusive group). Each threshold is tested on that value, and each rule takes its percent/amount from what the earlier ones left, in canonical order. Each is spread over the lines separately, exactly.
-* Buy-X-get-Y: the cheapest *get* units of each group are discounted; the engine picks the grouping. When units of equal price compete for the discounted slot, every choice is generated as its own pattern, so a stackable rule on one of them can make that one the better recipient. Bundle savings are spread over its units by price. Percent rounds down per unit.
-* **Ties**: more uses of higher-priority rules win, rule by rule (priority desc, id asc); then a fixed canonical order.
-* **Nth visit** = Nth order placed this UTC month (pending ones count). **Once per 30 days** = since the last redemption. Both are conditions usable on any rule.
+## 1. Assumptions
+* **Scale and input limits.** 50 branches, any till may call any replica; target 200 quotes/s with p95 < 50 ms. Carts ≤ 100 lines / 500 units, rule sets ≤ 5,000 rules; anything larger is rejected with 400.
+* **Money** is integer minor units, one currency, no tax. Marketing publishes rules as JSON (*percent_off, fixed_off, buy_x_get_y, bundle_price, spend_threshold*; customer conditions *once_per_30_days, nth_visit* on any rule); they are validated once at publish and stored in canonical form.
+* **Goal** = the lowest valid total. **Stacking policy:** a unit carries at most one non-stackable item promotion; stackable percent/fixed rules apply on top, compounding in priority order. Order level: at most one non-stackable rule (best total wins) plus any number of stackable *spend_threshold* rules (one per exclusive group), each tested on the value left after item promotions.
+* **Determinism.** Ties go to more uses of higher-priority rules (priority desc, id asc), then a fixed canonical order. Percent rounds down per unit; buy-X-get-Y discounts the cheapest *get* units; discounts are spread over lines by largest remainder.
+* **Customers.** Nth visit = Nth order reserved in the current UTC month (pending ones count, so two concurrent orders cannot both be “the 3rd”). Once-per-30-days = no live claim of that rule in 30 days. A quote with no customer cannot use customer-limited offers.
+* **Time and state.** Replica clocks are assumed synchronised and trusted. A reservation lasts 300 s; a quote can be redeemed for 900 s. **A quote is advisory; redeem is authoritative**: the price at redeem can differ if eligibility changed meanwhile.
 
-## 3. Components
+## 2. Component diagram
+![Component diagram](docs/diagrams/component.png)
+
+<details><summary>Text version of the component diagram</summary>
+
+```text
+ Clients: branch tills/app, marketing (publish, simulate), harness
+        |                         |  (either replica; tills pick one)
+        v                         v
+ +--------------------- api1 :8001 ----------------------+     +-- api2 :8002 --+
+ | app/serve.py   N workers, one SO_REUSEPORT socket each |     |  identical,    |
+ |      v                                                 |     |  stateless     |
+ | app/api.py     FastAPI, maps errors to 400/404/409/503 |     +-------+--------+
+ |      v                                                 |             |
+ | app/service.py PromoService: publish, quote, replay,   |             |
+ |                redeem, returns, simulate               |             |
+ |                cache: version -> compiled RuleIndex    |             |
+ |      v                                                 |             |
+ | engine/ (pure: no I/O, no clock, no randomness)        |             |
+ |   rules.py, index.py ........ validate, compile/version|             |
+ |   candidates.py, search.py, milp.py ... best packing   |             |
+ |   pricing.py, spread.py ..... order rules, trace, split|             |
+ |   eligibility.py, returns.py . once/30d, nth visit, refunds           |
+ +----------------------------+---------------------------+             |
+                              | SQL (transaction pool + autocommit      |
+                              v  quote pool)                            v
+                 +---------------------------------------------------------+
+                 | PostgreSQL 16: rule_versions, active_version, quotes,   |
+                 |                orders, returned_units                   |
+                 +---------------------------------------------------------+
 ```
- tills / app ─► api1 ─┐ (4 workers each,            ┌───────── PostgreSQL ─────────┐
- harness     ─► api2 ─┤  stateless)                  │ rule_versions (append-only)  │
-                      └───────── SQL ──────────────► │ active_version (one pointer) │
- app/serve.py    4 workers, one SO_REUSEPORT socket  │ quotes (immutable)           │
- app/service.py  versions, quotes, redemption        │ orders, returns              │
- app/api.py      HTTP + status codes; app/db.py      └──────────────────────────────┘
-     │ calls (pure: no I/O, no clock)
- engine/ rules.py validate → index.py compile per version (cached per process)
-         → candidates.py unit classes + patterns → search.py exact search
-         → pricing.py order rules, trace, exact spread │ eligibility.py │ spread.py
+
+</details>
+
+**Why it is shaped this way**
+* **Replicas hold no state** except a cache of compiled rule versions (immutable, so never stale). PostgreSQL is the only source of truth; adding replicas needs no coordination.
+* **The engine is pure** (no I/O, no clock, no randomness), so a stored quote replays to the identical result on any replica, at any later date.
+* **Pricing never touches the database.** Per version the engine compiles a sku/category index that picks the ~40 of 500 rules able to affect a cart.
+* **Best price = weighted set packing** (NP-hard), so greedy is wrong (8 of 40 golden carts). Identical units are counted as classes; independent parts are split; each part is solved by a memoised search with branch-and-bound, or by an integer program (HiGHS) when dense. Spend thresholds are checked after item promotions, so the engine also trades an item discount for a bigger order discount.
+* **Bounded work:** a deterministic work budget (counted units, not time) keeps latency flat; past it the result is flagged *optimal: false*.
+* **serve.py** gives each worker its own SO_REUSEPORT socket so keep-alive tills spread evenly across workers.
+
+## 3. Data model
+![Data model](docs/diagrams/datamodel.png)
+
+```text
+ active_version (id=1 CHECK, version) ..points to..> rule_versions (version PK, rules JSON, published_at)
+                                                         ^ many
+ quotes (id PK, version, customer, cart, blocked, result, created_at)  [insert-only]
+      ^ 1                ^ 1 (priced at redeem)
+      | orders.quote_id UNIQUE        | orders.priced_quote_id
+ orders (id PK, quote_id, priced_quote_id, customer, status, reserved_at, expires_at,
+         confirmed_at, claims)   INDEX (customer, reserved_at)
+      ^ many
+      | returned_units.order_id
+ returned_units (order_id, unit) PK, refund
 ```
 
-## 4. How pricing stays exact and fast
-1. **Compiled index per version**: sku/category inverted index + quantity check select the ~40 of 500 rules that can touch a cart. Pricing never touches the database.
-2. **Unit classes**: identical units are counted, not enumerated. **Patterns**: every way to apply a rule once; stackable effects are folded into pattern gains.
-3. **Components**: patterns sharing no class and no exclusive group that actually has two rules in the cart are solved independently.
-4. **Memoised DP + branch and bound**: branch on one unit of the first class with units left; memoise on (units left, owners of still-usable groups); decide single-discount classes in one step; try moves best-first and stop when an optimistic bound (price minus an equal share of what a group still pays, per unit) cannot tie.
-5. **Thresholds**: the best item saving *under a cap* (subtotal − min_spend) comes from reachable-savings bitsets shared by all caps; options whose upper bound cannot beat the best known total are skipped.
-6. **Budget**: a deterministic work budget (moves examined, not time, so replays match). Past it, the component is re-solved on a thinned pattern set and greedily, the better result is kept and the trace says `"optimal": false`.
+* **Immutable by design:** *rule_versions* and *quotes* are only ever inserted. *quotes.blocked* stores the eligibility decision used, so a replay needs no customer history. *orders.quote_id UNIQUE* makes redeem idempotent; *priced_quote_id* is the quote re-priced at redeem under the customer lock.
+* JSON is stored as canonical text (sorted keys). Quote JSON uses lz4 TOAST compression when PostgreSQL offers it. The old *returns* table is created for compatibility but no longer written; refunds live in *returned_units*.
 
-Measured, engine only, 500 rules spread over 40 categories, 30-line carts, all different: p50 ≈ 3 ms, p95 ≈ 6 ms; 1,500/1,500 carts proven optimal; slowest ≈ 5 ms in 4,000 carts after the budget fix below. A dense meal-deal cart (10 items in each of 3 groups) hits the budget and returns in ≈ 25 ms (the exact search needs minutes); where checkable, the fallback found the optimum.
+## 4. How data is kept consistent
+![Quote and redeem flows](docs/diagrams/flows.png)
 
-**Dense rule sets (integer program).** A component with more than 120 patterns goes to `engine/milp.py`: the same packing problem as a small integer program solved by HiGHS (scipy), deterministic (single thread, zero MIP gap, node limit), proven optimal for 20 and 10 categories, where the DP used to overcharge by about 2-4% on average. Without scipy, or with `PROMO_MILP=off`, the bounded search below applies unchanged.
+```text
+QUOTE (claims nothing, one DB round trip)
+  v = last active version seen -> read customer history (advisory) -> price_cart() (pure)
+    -> INSERT quote ... WHERE active_version = v
+         rows written = 1 -> return quote_id + result
+         rows written = 0 -> a publish landed: reread pointer, reprice (3 tries, then 409)
 
-**Where the bounded search still applies:** the figures above need rules spread over many categories. With the same 500 rules packed onto 3-20 categories (`harness/bench_dense.py`), most rules are relevant to every cart and the carts are flagged `optimal: false`. Both the search (a budget that follows the cart: 16,000 work units when its largest component has at most 120 patterns, so every normal cart finishes exactly, else 5,000; 1,500 per fallback and 3,000 for all fallbacks of one cart; a unit also charges for the state size, so the budget tracks latency; a component with more than 250 patterns, which the exact search never finished in measurement, skips straight to the fallback so the doomed attempt does not burn the budget) and pattern generation (300 candidates per rule, 800 per cart, counted as work done so replays match) are bounded. The 800 are spent **best-first**: bundle and buy-X-get-Y rules are ranked by `rule_bound`, a cheap upper estimate of one application's saving on this cart (top-priced matching units; it only ranks, never prices), ties by rule position, so a low-value rule early in priority order cannot starve a valuable one; this is the same idea as capping the promotions evaluated per group in commercial engines, but ranked by value instead of by order. When a rule still hits its cap, its fills are re-enumerated most-expensive-class first. p50 is 11 / 19 / 25 / 24 ms at 20 / 10 / 6 / 3 categories, p95 21 / 31 / 37 / 32 ms, p99 26 / 42 / 42 / 37 ms (400 carts per setting, warm; before the budget was sized by latency, p99 at 20 categories was 135 ms). Against a high-budget reference the average total is +0.6% / +0.0% / +0.9% / +0.6%, worst single cart up to +11% (README: +4.3% in the last re-measurement; `harness/gap_check.py` now reproduces the comparison: at 20 categories mean +0.81%, worst +4.08% over 20 carts; at 10 / 6 / 3 categories no cart above the reference, which cannot prove optimality there either, so these are lower bounds; the +11% was a single earlier observation). The result stays deterministic and exact-sum but is not proven optimal, and p95 at every density tested is under half the 50 ms target (not guaranteed on slower hardware).
+REDEEM (authoritative, serialised per customer)
+  BEGIN; advisory lock 'customer:<id>'
+    -> order for this quote exists? yes -> return the same order (idempotent)
+    -> no: quote older than 900 s? -> 409
+    -> re-read customer's live orders; reprice with the quote's own version
+    -> INSERT priced quote + INSERT order 'reserved' (expires_at = now + 300 s)
+    -> COMMIT (lock released)
+```
 
-## 5. Data model
-`rule_versions(version, rules, published_at)` immutable · `active_version(id = 1, version)` the pointer · `quotes(id, version, customer, cart, blocked, result, created_at)` immutable; `blocked` is the eligibility decision used, so replay needs no history · `orders(id, quote_id UNIQUE, priced_quote_id, customer, status, reserved_at, expires_at, confirmed_at, claims)`, indexed on `(customer, reserved_at)` · `returned_units(order_id, unit, refund)` (the legacy `returns` table is no longer written).
+1. **Atomic publish.** One transaction (serialised by an advisory lock) inserts the next immutable version and moves the single *active_version* row. No replica can see a half-published rule set.
+2. **A quote never mixes versions.** The worker prices in memory with the version it last saw, then records the quote with a **guarded insert** (*INSERT … WHERE active_version = v*). If a publish landed in between, 0 rows are written and the worker rereads and reprices. The insert is the quote’s linearization point, so every quote started after a publish returns uses the new version on every replica, in one DB round trip.
+3. **Once per 30 days / Nth visit across replicas.** Quotes claim nothing (their history read is advisory). Redeem takes `pg_advisory_xact_lock('customer:<id>')`, re-reads that customer’s live orders, reprices with the quote’s own version and reserves the order and its claims in the same transaction. Of N concurrent redeems exactly one wins; the others are priced without the offer and the trace says why. A hash collision only adds waiting.
+4. **Abandoned orders give the offer back with no job.** “Live” is computed, not stored: confirmed, or reserved and not yet expired. Confirm and cancel take the same lock as redeem, so they cannot race it.
+5. **Exact replay.** same version + stored eligibility + deterministic engine → identical result, reported as *matches*; results also record the engine version.
+6. **Money to the cent.** Largest-remainder spreading (1,000 over 3 lines = 333/333/334), so line discounts always sum to the discount. A return refunds what the unit actually paid (item discount + its share of order-level discounts); refunds are cumulative under a per-order lock, a unit cannot be returned twice (PK), and if the units that stay no longer reach a spend threshold the order used, that discount is clawed back whole. Total refunds never exceed what was paid.
 
-## 6. Consistency model
-* **Publish**: one transaction inserts the version and moves the pointer.
-* **Quote** claims nothing. A worker prices with the immutable version it last saw active and records the quote with a *guarded insert* (`INSERT … SELECT … WHERE active version = the one used`): if a publish happened meanwhile, nothing is written and the worker rereads and reprices. The insert is the quote's linearization point, so no quote mixes versions and every quote started after a publish returns uses the new version on every replica, in one database round trip. Quotes are appended with `synchronous_commit=on` by default, so every issued quote survives a database crash (audit trail); `QUOTE_SYNC_COMMIT=off` is the faster, less durable option (a crash may then lose a just-issued quote, never an order or claim); customer history read at quote time is advisory.
-* **Redeem**: per-customer `pg_advisory_xact_lock`; re-read history, reprice with the quote's version, reserve the order and claims for 300 s. One of N concurrent redemptions wins; losers are priced without the offer and told why. `orders.quote_id UNIQUE` makes it idempotent.
-* **Abandoned orders**: an expired reservation stops counting in the eligibility function — no job, no API call. Confirm keeps the claim; cancel releases it.
-* **Replay**: same version + stored eligibility + deterministic engine (integers, canonical order, no clock) → identical result, reported as `matches`.
-* **Money**: largest-remainder spread, ties to the last line (1,000 over three lines → 333/333/334). A return refunds the units' actual net price (`engine/returns.py`: item savings per unit, each order-level rule's line share spread over the line's units, exact). Refunds are cumulative: total refunded = paid − cost of the units that stay. If the remaining units fall below a spend threshold the order used, that rule's whole discount is clawed back, so a fully returned order refunds exactly what was paid and no sequence of returns can refund more.
-
-## 7. Failure modes
+## 5. What can fail and how it is handled
 | Failure | Handling |
 |---|---|
-| Replica dies or restarts | Stateless; rules recompiled on demand (one thread per version); a dead worker restarts its container; clients retry; redeem is idempotent. |
-| Publish while a quote is being priced | The guarded insert writes nothing; the worker reprices with the new version. |
-| Database down | Fail closed with 503 — never price from a possibly stale version. |
-| Database crash just after a quote | That quote may be lost; redeeming it fails and the till re-quotes. |
-| Two branches redeem for one customer | Advisory lock serialises them: one claim, one full-price order with a reason. |
-| Lock-key hash collision | Extra waiting only, never a double claim. |
-| Order abandoned | Reservation expires after 300 s; the offer is available again. |
-| Invalid rule set | Rejected before the transaction; active version unchanged. |
-| Pathological cart | Work budget and fallback; `optimal: false`, still exact-sum and deterministic. |
-| Engine code changes | Results record `engine`; a replay that differs shows `matches: false`. |
+| Replica or worker dies | Stateless. If a worker dies the replica process exits non-zero and Docker restarts it (*restart: on-failure*); rules are recompiled on demand (one thread compiles, others wait); redeem is idempotent, so tills can retry. |
+| Publish during pricing | Guarded insert writes nothing; the worker reprices with the new version (3 tries, then 409 “try again”). Two simultaneous publishes are serialised by an advisory lock. |
+| Invalid rules, cart or oversize input | Rejected with 400 before any write; the active version is unchanged. |
+| Database down or pool exhausted | 503, fail closed: a quote is only returned once it is recorded against the active version, so nothing is ever priced from a possibly stale version. |
+| Database crash right after a quote | Quotes are durable by default (*synchronous_commit=on*). With *QUOTE_SYNC_COMMIT=off* the last fraction of a second of quotes can be lost: redeem returns 404 and the till re-quotes. Orders and claims always use full transactions. |
+| Two branches redeem for one customer | Advisory lock serialises them: one claim, the other order is full price with a reason (verified: 200 concurrent redeems → exactly 1 winner). |
+| Till retries or times out on redeem | *orders.quote_id UNIQUE* plus an existence check returns the same order; no double claim. |
+| Order abandoned / confirm after expiry | Reservation expires after 300 s and stops counting; confirming an expired order returns 409; cancel releases the claim. |
+| Pathological or dense cart | Deterministic work budget, fallback search, integer program for dense components; result is exact-sum and replayable, flagged *optimal: false* if not proven best. |
+| Engine code changes after a quote | Replay reports *matches: false* and the stored result carries the engine version, so a price change is detectable, never silent. |
+| Over-refund or double return | Refund = max(0, entitled − already refunded) under a per-order lock; (order, unit) primary key blocks a repeat. |
 
-## 8. Deliberately left out
-Authentication, rate limits, taxes, currencies; stackable bundles/buy-X-get-Y; push-based version activation (a pointer read per quote is simpler and linearizable); quote retention; a load balancer. **Remaining risk**: rule sets concentrated on few categories (and dense category bundles over many distinct items) are exponential for the exact search and costly in pattern generation — both are bounded and ranked best-first and flagged `optimal: false`, at a small cost in price quality, and p95 is 21-24 ms there, under the 50 ms target (see section 4).
+## 6. What was left out on purpose
+* **Authentication, rate limiting, tax, multi-currency**: outside the pricing problem; left to the deployment environment.
+* **Stackable bundles and buy-X-get-Y** (stackable *item* rules are per-unit percent/fixed only): they would make the packing non-separable; documented as unsupported.
+* **Push-based version activation** (LISTEN/NOTIFY): a pointer read per quote is simpler and linearizable; cost is that the first quote after a publish pays one rule compile.
+* **Proven optimum on very dense rule sets** (500 rules on 3–6 categories): bounded and flagged *optimal: false* (measured about 1% above the best total on average, worst cases a few percent) instead of risking the latency target.
+* **Quote retention/partitioning, metrics, tracing, a load balancer** (two replica ports are exposed; tills pick one), and **clock-skew tolerance** (replica clocks are trusted).
