@@ -1,5 +1,13 @@
 # P3: Promotion and Pricing Engine with Best-Price Stacking
 
+[![CI/CD](https://github.com/Shriyashetty0510/Shriya_P3_Promotion_Engine/actions/workflows/ci.yml/badge.svg)](https://github.com/Shriyashetty0510/Shriya_P3_Promotion_Engine/actions/workflows/ci.yml)
+![Python](https://img.shields.io/badge/Python-3.13-3776AB?logo=python&logoColor=white)
+![PostgreSQL](https://img.shields.io/badge/PostgreSQL-16-4169E1?logo=postgresql&logoColor=white)
+![Docker](https://img.shields.io/badge/Docker-Enabled-2496ED?logo=docker&logoColor=white)
+![Coverage](https://img.shields.io/badge/Local%20Coverage-94%25-brightgreen)
+![Latency](https://img.shields.io/badge/CI%20p95-8.8ms-brightgreen)
+![Load](https://img.shields.io/badge/CI%20Load-200%20req%2Fs-brightgreen)
+
 A pricing service for a 50-branch restaurant chain. Marketing publishes promotion rules as JSON (no release needed). For every cart the engine returns the **lowest valid total**, deterministically, with a trace of every rule applied or rejected and why.
 
 * Rule sets are **versioned** and switch atomically on every replica.
