@@ -1,6 +1,7 @@
 """Read-only pricing snapshot. Refresh off request path; never claims an offer."""
 import threading
 import time
+import logging
 
 class Preview:
     def __init__(self,store):
@@ -14,8 +15,13 @@ class Preview:
         self.state=(idx,history,time.monotonic())
     def run(self):
         while not self.stop.is_set():
-            try: self.refresh()
-            except Exception: pass  # stale snapshots rejected below
+            #try: self.refresh()
+            #except Exception: pass  # stale snapshots rejected below
+            #self.stop.wait(.1)
+            try:
+                    self.refresh()
+            except Exception:
+                    logging.exception("Pricing snapshot refresh failed")
             self.stop.wait(.1)
     def price(self,cart,customer='',now=None,version=None):
         state=self.state
