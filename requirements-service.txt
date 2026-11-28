@@ -1,7 +1,0 @@
--r requirements.txt
-fastapi
-uvicorn
-psycopg[binary]
-httpx
-
-psycopg-pool

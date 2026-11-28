@@ -1,111 +1,56 @@
-import importlib
-import sys
-
+"""HTTP contract: status codes and the happy path through every endpoint (SQLite)."""
 import pytest
 from fastapi.testclient import TestClient
+
+CART = {"lines": [{"sku": "shirt", "category": "tops", "price": 2000, "qty": 2},
+                  {"sku": "cap", "category": "hats", "price": 1000, "qty": 1}]}
+RULES = [{"id": "X", "type": "buy_x_get_y", "buy": {"sku": "shirt", "qty": 2}, "get": {"sku": "cap", "qty": 1}},
+         {"id": "Y", "type": "percent_off", "target": {"sku": "shirt"}, "percent": 40}]
 
 
 @pytest.fixture
 def client(tmp_path, monkeypatch):
-    monkeypatch.setenv(
-        "DATABASE_URL", str(tmp_path / "api_test.db")
-    )
-
-    monkeypatch.delitem(sys.modules, "api", raising=False)
-    api = importlib.import_module("api")
-
-    with TestClient(api.app) as test_client:
+    monkeypatch.setenv("DATABASE_URL", str(tmp_path / "api.db"))
+    from app.api import app
+    with TestClient(app) as test_client:
         yield test_client
 
-    sys.modules.pop("api", None)
+
+def test_full_flow(client):
+    assert client.get("/health").json()["status"] == "ok"
+    assert client.post("/versions", json={"rules": RULES}).json() == {"version": 1}
+    quote = client.post("/quotes", json={"cart": CART, "customer": "c-1"})
+    assert quote.status_code == 201 and quote.json()["total"] == 3400
+    quote_id = quote.json()["quote_id"]
+    assert client.get(f"/quotes/{quote_id}/replay").json()["matches"] is True
+    order = client.post(f"/quotes/{quote_id}/redeem").json()
+    assert order["status"] == "reserved" and order["total"] == 3400
+    assert client.post(f"/orders/{order['order_id']}/confirm").json()["status"] == "confirmed"
+    refund = client.post(f"/orders/{order['order_id']}/returns", json={"line": 0, "qty": 1}).json()
+    assert refund["refund"] == 1200                               # one shirt: 2000 - 800
+    assert [r["id"] for r in client.get("/versions/1").json()["rules"]] == ["X", "Y"]   # canonical order
+    report = client.post("/simulations", json={"rules": [], "start": 0, "end": 4_000_000_000}).json()
+    assert report["orders"] == 1 and report["difference"] == 1600
 
 
-def test_api_health(client):
-    response = client.get("/health")
-    assert response.status_code == 200
-    assert response.json() == {"status": "ok"}
+def test_database_outage_fails_closed_with_503(client, monkeypatch):
+    import psycopg
+    from app.api import app
+
+    def down(*args, **kwargs):
+        raise psycopg.OperationalError("connection refused")
+
+    monkeypatch.setattr(app.state.service.db, "query", down)
+    response = client.post("/quotes", json={"cart": CART})
+    assert response.status_code == 503 and "database unavailable" in response.json()["error"]
 
 
-def test_api_quote_lifecycle(client):
-    rules = [
-        {
-            "id": "discount",
-            "type": "fixed_off",
-            "target": {"sku": "a"},
-            "amount": 100,
-        }
-    ]
-
-    response = client.post("/versions", json={"rules": rules})
-    assert response.status_code == 200
-    version = response.json()["version"]
-
-    response = client.get("/versions/active")
-    assert response.status_code == 200
-    assert response.json()["version"] == version
-
-    body = {
-        "customer": "test-customer",
-        "cart": {
-            "lines": [
-                {"sku": "a", "qty": 1, "price": 1000}
-            ]
-        },
-    }
-
-    response = client.post("/quotes", json=body)
-    assert response.status_code == 200
-
-    quote = response.json()
-    assert quote["total"] == 900
-    assert quote["discount"] == 100
-    assert quote["version"] == version
-
-    qid = quote["id"]
-
-    response = client.get(f"/quotes/{qid}/replay")
-    assert response.status_code == 200
-    assert response.json()["matches"] is True
-
-    response = client.post(f"/quotes/{qid}/redeem")
-    assert response.status_code == 200
-    oid = response.json()["order_id"]
-
-    response = client.post(f"/orders/{oid}/confirm")
-    assert response.status_code == 200
-
-    #response = client.post(f"/quotes/{qid}/redeem")
-    #assert response.status_code == 400
-    response = client.post(f"/quotes/{qid}/redeem")
-    assert response.status_code == 200
-
-    repeated = response.json()
-    assert repeated["order_id"] == oid
-    assert repeated["total"] == 900
-
-    final_qid = repeated["quote_id"]
-    assert final_qid != qid
-
-    response = client.post(f"/quotes/{final_qid}/redeem")
-    assert response.status_code == 400
-
-
-def test_api_missing_quote(client):
-    response = client.get("/quotes/nonexistent/replay")
-    assert response.status_code == 404
-
-
-def test_api_preview(client):
-    response = client.post(
-        "/preview",
-        json={
-            "cart": {
-                "lines": [
-                    {"sku": "a", "qty": 1, "price": 1000}
-                ]
-            }
-        },
-    )
-
-    assert response.status_code == 200
-    assert response.json()["total"] == 1000
+def test_errors(client):
+    assert client.post("/versions", json={"rules": [{"id": "1", "type": "nope"}]}).status_code == 400
+    assert client.post("/quotes", json={"cart": {"lines": [{"sku": "a", "price": -1}]}}).status_code == 400
+    assert client.get("/quotes/missing/replay").status_code == 404
+    assert client.post("/orders/missing/confirm").status_code == 404
+    quote_id = client.post("/quotes", json={"cart": CART}).json()["quote_id"]
+    order_id = client.post(f"/quotes/{quote_id}/redeem").json()["order_id"]
+    client.post(f"/orders/{order_id}/confirm")
+    assert client.post(f"/orders/{order_id}/cancel").status_code == 409

@@ -1,31 +1,37 @@
-"""Step 2: spread an order-level discount across lines without losing a cent.
+"""Spread a discount across lines (or units) without losing a cent.
 
-Largest-remainder method, integer maths only (no floats):
-  share_i = floor(D * a_i / S), then the leftover cents go to the lines with
-  the biggest fractional remainder; ties go to the LAST line.
+Largest-remainder method in integer arithmetic only:
+  share_i = floor(D * a_i / S); the leftover minor units go one each to the
+  largest fractional remainders, ties to the LAST line. 1,000 over three equal
+  lines gives [333, 333, 334]; the shares always sum exactly to D.
 """
 
 
-def spread_discount(discount, line_amounts):
-    """Return per-line discounts (minor units) that sum exactly to `discount`."""
-    total = sum(line_amounts)
-    if discount < 0 or any(a < 0 for a in line_amounts):
+def spread_discount(discount, amounts):
+    """Per-line shares of `discount`, proportional to `amounts`, summing exactly to it."""
+    total = sum(amounts)
+    if discount < 0 or any(a < 0 for a in amounts):
         raise ValueError("amounts must be non-negative")
     if discount > total:
-        raise ValueError("discount cannot exceed the order total")
-    if discount == 0 or total == 0:
-        return [0] * len(line_amounts)
-
-    shares = [discount * a // total for a in line_amounts]
-    remainders = [discount * a % total for a in line_amounts]
-    leftover = discount - sum(shares)          # always < number of lines
-    # biggest remainder first; on ties the later line wins
-    order = sorted(range(len(line_amounts)), key=lambda i: (-remainders[i], -i))
-    for i in order[:leftover]:
+        raise ValueError("discount cannot exceed the amount it is spread over")
+    if discount == 0:
+        return [0] * len(amounts)
+    shares = [discount * a // total for a in amounts]
+    remainders = [discount * a % total for a in amounts]
+    leftover = discount - sum(shares)                 # always < len(amounts)
+    by_remainder = sorted(range(len(amounts)), key=lambda i: (-remainders[i], -i))
+    for i in by_remainder[:leftover]:
         shares[i] += 1
     return shares
 
 
-def refund_for_line(discount_shares, line_index, line_amount):
-    """Partial return: money back for one line = its price minus its discount share."""
-    return line_amount - discount_shares[line_index]
+def refund_amount(line_net, line_qty, already_returned, returning):
+    """Refund for returning `returning` more units of a line that was paid `line_net` in total.
+
+    Cumulative rounding: after every unit has come back the refunds sum exactly to
+    line_net, whatever the order and size of the partial returns.
+    """
+    if not 0 < returning <= line_qty - already_returned:
+        raise ValueError("cannot return more units than were bought")
+    after = already_returned + returning
+    return line_net * after // line_qty - line_net * already_returned // line_qty

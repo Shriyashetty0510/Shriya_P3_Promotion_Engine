@@ -1,22 +1,8 @@
-# Code coverage reports
-.coverage
-.coverage.*
-htmlcov/
-coverage.xml
-
-# CI reports and artifacts
-test-results.xml
-build-report.txt
-pylint-report.txt
-bandit-report.json
-dependency-audit.json
-
-# Testing and analysis caches
+__pycache__/
 .pytest_cache/
 .hypothesis/
-.pylint.d/
-# Python cache
-__pycache__/
-*.pyc
-*.pyo
-*.pyd
+.venv/
+venv/
+*.db
+*.db-*
+.env

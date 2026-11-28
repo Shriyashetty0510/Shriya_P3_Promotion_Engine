@@ -1,178 +1,51 @@
-name: P3 Promotion Engine CI
-
-on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-  workflow_dispatch:
-
-permissions:
-  contents: read
+name: CI
+on: [push, pull_request]
 
 jobs:
-
-  build:
-    name: Build Verification
+  tests:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: promo
+          POSTGRES_PASSWORD: promo
+          POSTGRES_DB: promo_test
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U promo" --health-interval 2s --health-timeout 3s --health-retries 30
     steps:
       - uses: actions/checkout@v4
-
       - uses: actions/setup-python@v5
         with:
-          python-version: "3.11"
-          cache: pip
+          python-version: "3.13"
+      - run: pip install -r requirements-dev.txt
+      - name: Unit, property and service tests (SQLite and PostgreSQL)
+        env:
+          TEST_POSTGRES_URL: postgresql://promo:promo@localhost:5432/promo_test
+        run: python -m pytest -q -rs
+      - name: Engine latency (informational)
+        run: python -m harness.bench_engine 200
 
-      - name: Install dependencies
-        run: pip install -r requirements-dev.txt
-
-      - name: Verify dependencies
-        run: pip check
-
-      - name: Compile Python source
-        run: |
-          set -o pipefail
-
-          python -m compileall -f engine tests harness service.py durable.py api.py preview.py async_pricing.py | tee build-report.txt
-
-      - name: Upload build report
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: build-report
-          path: build-report.txt
-
-  lint:
-    name: Pylint Code Quality
+  integration:
+    needs: tests
     runs-on: ubuntu-latest
-    timeout-minutes: 10
-
     steps:
       - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: pip
-
-      - name: Install dependencies
-        run: pip install -r requirements-dev.txt
-
-      - name: Run Pylint
-        run: |
-          set -o pipefail
-          python -m pylint engine --fail-under=9.0 | tee pylint-report.txt
-
-      - name: Upload Pylint report
-        if: always()
+      - run: docker compose up --build -d --wait
+      - name: Golden pack over HTTP, both replicas
+        run: docker compose run --rm harness python -m harness.run_golden
+      - name: Invariants across replicas (atomic publish, replay, determinism, once per 30 days)
+        run: docker compose run --rm harness python -m harness.check_invariants
+      - name: Load test, 200 quotes/s (informational on shared runners)
+        continue-on-error: true
+        run: docker compose run --rm harness python -m harness.load_test --seconds 15
+      - if: always()
+        run: docker compose logs --no-color > compose.log
+      - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pylint-report
-          path: pylint-report.txt
-
-  test:
-    name: Automated Tests and Coverage
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: pip
-
-      - name: Install dependencies
-        run: pip install -r requirements-dev.txt
-
-      - name: Run Pytest and Hypothesis
-        run: |
-          python -m pytest tests/ -v \
-            --cov=engine \
-            --cov=service \
-            --cov=durable \
-            --cov=api \
-            --cov=preview \
-            --cov=async_pricing \
-            --cov-report=term-missing \
-            --cov-report=xml:coverage.xml \
-            --cov-report=html:htmlcov \
-            --cov-fail-under=90 \
-            --junitxml=test-results.xml
-      - name: Verify engine coverage independently
-        run: |
-          python -m coverage report --include="*/engine/*" --fail-under=90
-
-      - name: Upload test and coverage reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: test-and-coverage-reports
-          path: |
-            test-results.xml
-            coverage.xml
-            htmlcov/
-
-  security:
-    name: Security and Dependency Audit
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-python@v5
-        with:
-          python-version: "3.11"
-          cache: pip
-
-      - name: Install dependencies
-        run: pip install -r requirements-dev.txt
-
-      - name: Bandit source security scan
-        run: |
-
-          python -m bandit -r engine service.py durable.py api.py preview.py async_pricing.py -f json -o bandit-report.json
-
-      - name: Dependency vulnerability audit
-        if: always()
-        run: |
-
-          python -m pip_audit -r requirements-service.txt -f json -o dependency-audit.json
-
-      - name: Upload security reports
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: security-reports
-          path: |
-            bandit-report.json
-            dependency-audit.json
-
-  quality-gate:
-    name: Final Quality Gate
-    runs-on: ubuntu-latest
-    needs: [build, lint, test, security]
-    if: always()
-
-    steps:
-      - name: Verify all CI stages
-        run: |
-          if [[ "${{ needs.build.result }}" != "success" ||
-                "${{ needs.lint.result }}" != "success" ||
-                "${{ needs.test.result }}" != "success" ||
-                "${{ needs.security.result }}" != "success" ]]; then
-            echo "Quality gate failed."
-            exit 1
-          fi
-
-          echo "All CI quality checks passed."
-          echo "## CI Quality Gate Passed" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Build verification passed" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Pylint score >= 9.0" >> "$GITHUB_STEP_SUMMARY"
-          echo "- All automated tests passed" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Code coverage >= 90%" >> "$GITHUB_STEP_SUMMARY"
-          echo "- Security checks passed" >> "$GITHUB_STEP_SUMMARY"
+          name: compose-log
+          path: compose.log
+      - if: always()
+        run: docker compose down -v

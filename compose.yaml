@@ -1,25 +1,53 @@
+# docker compose up --build        -> PostgreSQL + two API replicas (ports 8001 and 8002)
+# docker compose run --rm harness  -> golden pack, invariant checks and load test against both replicas
+name: p3-promo     # fixed project name: never reuses containers or volumes of another folder named alike
 services:
   db:
-    image: postgres:16
+    image: postgres:16-alpine
     environment:
-      POSTGRES_DB: p3
-      POSTGRES_USER: p3
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-localdev}
+      POSTGRES_DB: promo
+      POSTGRES_USER: promo
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-promo-local-only}
     healthcheck:
-      test: ["CMD-SHELL", "pg_isready -U p3"]
+      test: ["CMD-SHELL", "pg_isready -U promo -d promo"]
       interval: 2s
       timeout: 3s
-      retries: 20
-    volumes: ["pgdata:/var/lib/postgresql/data"]
+      retries: 30
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+
   api1: &api
     build: .
+    image: p3-promo-engine
+    restart: on-failure
     environment:
-      DATABASE_URL: postgresql://p3:${POSTGRES_PASSWORD:-localdev}@db/p3
+      DATABASE_URL: postgresql://promo:${POSTGRES_PASSWORD:-promo-local-only}@db:5432/promo
+      WEB_CONCURRENCY: "${WEB_CONCURRENCY:-4}"   # worker processes per replica
+      WORKER_THREADS: "${WORKER_THREADS:-4}"     # concurrent requests per worker process
+      DB_POOL_SIZE: "4"                          # per pool, two pools per worker: 2 x 4 x 4 x 2 = 64 < 100
+      RESERVATION_TTL_SECONDS: "300"
     depends_on:
-      db: {condition: service_healthy}
-    ports: ["8010:8000"]
+      db:
+        condition: service_healthy
+    ports:
+      - "8001:8000"
+
   api2:
     <<: *api
-    ports: ["8011:8000"]
+    ports:
+      - "8002:8000"
+
+  harness:
+    image: p3-promo-engine
+    profiles: ["harness"]
+    environment:
+      REPLICAS: http://api1:8000,http://api2:8000
+    depends_on:
+      api1:
+        condition: service_healthy
+      api2:
+        condition: service_healthy
+    command: ["sh", "-c", "python -m harness.run_golden && python -m harness.check_invariants && python -m harness.load_test"]
+
 volumes:
   pgdata:
