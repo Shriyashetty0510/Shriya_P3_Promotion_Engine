@@ -1,0 +1,25 @@
+services:
+  db:
+    image: postgres:16
+    environment:
+      POSTGRES_DB: p3
+      POSTGRES_USER: p3
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-localdev}
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U p3"]
+      interval: 2s
+      timeout: 3s
+      retries: 20
+    volumes: ["pgdata:/var/lib/postgresql/data"]
+  api1: &api
+    build: .
+    environment:
+      DATABASE_URL: postgresql://p3:${POSTGRES_PASSWORD:-localdev}@db/p3
+    depends_on:
+      db: {condition: service_healthy}
+    ports: ["8010:8000"]
+  api2:
+    <<: *api
+    ports: ["8011:8000"]
+volumes:
+  pgdata:

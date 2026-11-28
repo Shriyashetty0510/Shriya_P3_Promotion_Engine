@@ -34,7 +34,8 @@ jobs:
       - name: Compile Python source
         run: |
           set -o pipefail
-          python -m compileall -f engine tests | tee build-report.txt
+
+          python -m compileall -f engine tests harness service.py durable.py api.py preview.py async_pricing.py | tee build-report.txt
 
       - name: Upload build report
         if: always()
@@ -91,11 +92,19 @@ jobs:
         run: |
           python -m pytest tests/ -v \
             --cov=engine \
+            --cov=service \
+            --cov=durable \
+            --cov=api \
+            --cov=preview \
+            --cov=async_pricing \
             --cov-report=term-missing \
             --cov-report=xml:coverage.xml \
             --cov-report=html:htmlcov \
             --cov-fail-under=90 \
             --junitxml=test-results.xml
+      - name: Verify engine coverage independently
+        run: |
+        python -m coverage report --include="*/engine/*" --fail-under=90
 
       - name: Upload test and coverage reports
         if: always()
@@ -125,12 +134,14 @@ jobs:
 
       - name: Bandit source security scan
         run: |
-          python -m bandit -r engine -f json -o bandit-report.json
+
+          python -m bandit -r engine service.py durable.py api.py preview.py async_pricing.py -f json -o bandit-report.json
 
       - name: Dependency vulnerability audit
         if: always()
         run: |
-          python -m pip_audit -r requirements.txt -f json -o dependency-audit.json
+
+          python -m pip_audit -r requirements-service.txt -f json -o dependency-audit.json
 
       - name: Upload security reports
         if: always()

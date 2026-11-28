@@ -1,6 +1,7 @@
 import pytest
 from hypothesis import given, strategies as st
 from engine import spread_discount, refund_for_line
+from hypothesis import settings, HealthCheck
 
 
 def test_spec_example_333_333_334():
@@ -34,12 +35,34 @@ def test_rejects_bad_input():
         spread_discount(-1, [1000])
 
 
-amounts = st.lists(st.integers(min_value=1, max_value=10**7), min_size=1, max_size=30)
+#amounts = st.lists(st.integers(min_value=1, max_value=10**7), min_size=1, max_size=30)
 
 
-@given(amounts, st.data())
-def test_property_exact_sum_bounds_and_determinism(lines, data):
-    discount = data.draw(st.integers(min_value=0, max_value=sum(lines)))
+#@given(amounts, st.data())
+#def test_property_exact_sum_bounds_and_determinism(lines, data):
+    #discount = data.draw(st.integers(min_value=0, max_value=sum(lines)))
+@st.composite
+def discount_cases(draw):
+    lines = draw(
+        st.lists(
+            st.integers(min_value=1, max_value=10**7),
+            min_size=1,
+            max_size=30,
+        )
+    )
+    discount = draw(st.integers(min_value=0, max_value=sum(lines)))
+    return lines, discount
+
+
+#@given(discount_cases())
+#def test_property_exact_sum_bounds_and_determinism(case):
+@settings(
+    max_examples=100,
+    suppress_health_check=[HealthCheck.too_slow],
+)
+@given(discount_cases())
+def test_property_exact_sum_bounds_and_determinism(case):
+    lines, discount = case
     shares = spread_discount(discount, lines)
     assert sum(shares) == discount                         # not a cent lost
     assert all(0 <= s <= a for s, a in zip(shares, lines))  # never over a line
