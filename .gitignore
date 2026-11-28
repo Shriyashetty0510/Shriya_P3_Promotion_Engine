@@ -6,3 +6,7 @@ venv/
 *.db
 *.db-*
 .env
+
+.coverage
+coverage.xml
+htmlcov/

@@ -1,8 +1,60 @@
-name: CI
-on: [push, pull_request]
+name: P3 Promotion Engine CI/CD
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
 
 jobs:
+  build:
+    name: Build Verification
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements-dev.txt
+      - run: python -m compileall -q engine app harness
+      - run: docker compose config --quiet
+
+  lint:
+    name: Pylint Code Quality
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install -r requirements-dev.txt pylint
+      - name: Code quality verification
+        run: |
+          python -m pylint engine app --extension-pkg-allow-list=orjson --fail-under=8.0
+
+  security:
+    name: Security and Dependency Audit
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - run: pip install bandit pip-audit
+      - name: Security scan report
+        run: python -m bandit -r engine app --exit-zero
+      - name: Security gate
+        run: python -m bandit -r engine app --severity-level high
+      - name: Dependency vulnerability audit
+        run: python -m pip_audit -r requirements.txt
+
   tests:
+    name: Automated Tests and Coverage
+    needs: build
     runs-on: ubuntu-latest
     services:
       postgres:
@@ -11,41 +63,115 @@ jobs:
           POSTGRES_USER: promo
           POSTGRES_PASSWORD: promo
           POSTGRES_DB: promo_test
-        ports: ["5432:5432"]
+        ports:
+          - 5432:5432
         options: >-
-          --health-cmd "pg_isready -U promo" --health-interval 2s --health-timeout 3s --health-retries 30
+          --health-cmd "pg_isready -U promo"
+          --health-interval 2s
+          --health-timeout 3s
+          --health-retries 30
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: "3.13"
-      - run: pip install -r requirements-dev.txt
-      - name: Unit, property and service tests (SQLite and PostgreSQL)
+      - run: pip install -r requirements-dev.txt pytest-cov
+      - name: Unit, property and PostgreSQL tests
         env:
           TEST_POSTGRES_URL: postgresql://promo:promo@localhost:5432/promo_test
-        run: python -m pytest -q -rs
-      - name: Engine latency (informational)
-        run: python -m harness.bench_engine 200
+        run: |
+          python -m pytest -q -rs --cov=engine --cov=app --cov-report=term-missing --cov-report=xml --cov-fail-under=90 --junitxml=test-results.xml
+      - name: Upload test and coverage reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-and-coverage-reports
+          path: |
+            coverage.xml
+            test-results.xml
 
-  integration:
-    needs: tests
+  docker:
+    name: Docker Build and Deployment Verification
+    needs: [lint, security, tests]
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
       - run: docker compose up --build -d --wait
-      - name: Golden pack over HTTP, both replicas
-        run: docker compose run --rm harness python -m harness.run_golden
-      - name: Invariants across replicas (atomic publish, replay, determinism, once per 30 days)
-        run: docker compose run --rm harness python -m harness.check_invariants
-      - name: Load test, 200 quotes/s (informational on shared runners)
-        continue-on-error: true
-        run: docker compose run --rm harness python -m harness.load_test --seconds 15
+      - run: docker compose ps
+      - name: Collect deployment logs
+        if: always()
+        run: docker compose logs --no-color > deployment.log
+      - name: Upload deployment logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: docker-deployment-logs
+          path: deployment.log
       - if: always()
-        run: docker compose logs --no-color > compose.log
+        run: docker compose down -v
+
+  integration:
+    name: PostgreSQL Integration and Golden Cart Tests
+    needs: docker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up --build -d --wait
+      - name: Golden cart verification
+        run: docker compose run --rm harness python -m harness.run_golden
+      - name: Atomic publishing, replay and concurrent redemption
+        run: docker compose run --rm harness python -m harness.check_invariants
+      - if: always()
+        run: docker compose logs --no-color > integration.log
       - if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: compose-log
-          path: compose.log
+          name: integration-logs
+          path: integration.log
       - if: always()
         run: docker compose down -v
+
+  performance:
+    name: Performance and Load Testing
+    needs: docker
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: docker compose up --build -d --wait
+      - name: Pricing engine latency
+        run: docker compose run --rm harness python -m harness.bench_engine 200
+      - name: Load test at 200 quotes per second
+        run: |
+          set -o pipefail
+          docker compose run --rm harness python -m harness.load_test --seconds 15 | tee performance.log
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: performance-report
+          path: performance.log
+      - if: always()
+        run: docker compose down -v
+
+  quality-gate:
+    name: Final Quality Gate
+    needs: [build, lint, security, tests, docker, integration, performance]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: Verify all pipeline stages
+        env:
+          BUILD: ${{ needs.build.result }}
+          LINT: ${{ needs.lint.result }}
+          SECURITY: ${{ needs.security.result }}
+          TESTS: ${{ needs.tests.result }}
+          DOCKER: ${{ needs.docker.result }}
+          INTEGRATION: ${{ needs.integration.result }}
+          PERFORMANCE: ${{ needs.performance.result }}
+        run: |
+          for result in "$BUILD" "$LINT" "$SECURITY" "$TESTS" "$DOCKER" "$INTEGRATION" "$PERFORMANCE"; do
+            if [ "$result" != "success" ]; then
+              echo "Quality gate failed: $result"
+              exit 1
+            fi
+          done
+          echo "All CI/CD quality gates passed."

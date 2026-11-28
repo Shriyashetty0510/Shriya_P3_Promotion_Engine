@@ -234,7 +234,7 @@ def _best_option(index, patterns, classes, stacking, subtotal, blocked, budget):
             vector = selection.vector
             for pos, _, _ in plan:
                 vector = add_count(vector, pos, 1)
-            if best is None or better(vector, best[1]):
+            if best is None or better(vector, best[1]):  # pylint: disable=unsubscriptable-object
                 best = (total, vector, plan, selection)
     return best, optimal
 
