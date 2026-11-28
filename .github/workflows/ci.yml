@@ -104,7 +104,7 @@ jobs:
             --junitxml=test-results.xml
       - name: Verify engine coverage independently
         run: |
-        python -m coverage report --include="*/engine/*" --fail-under=90
+          python -m coverage report --include="*/engine/*" --fail-under=90
 
       - name: Upload test and coverage reports
         if: always()
